@@ -8,8 +8,15 @@ from playwright.sync_api import sync_playwright
 
 OUT = Path("meta_ai_output")
 OUT.mkdir(exist_ok=True)
-LOGIN_MARKERS = ("log in to continue", "log in or sign up", "sign in to continue",
-                 "create an account", "verify you're human", "captcha", "unusual activity")
+LOGIN_MARKERS = (
+    "log in to continue", "log in or sign up", "sign in to continue",
+    "create an account", "verify you're human", "captcha", "unusual activity",
+)
+AGE_GATE_MARKERS = (
+    "providing your birthday helps make sure you get the right experience",
+    "welcome to meta ai",
+    "by continuing, you agree to meta",
+)
 
 
 def body_text(page):
@@ -20,7 +27,7 @@ def body_text(page):
 
 
 def save_diagnostics(page, reason):
-    """Save enough page state to diagnose UI changes; never save cookies or storage."""
+    """Save visible page state for diagnosis; never save cookies or browser storage."""
     OUT.mkdir(exist_ok=True)
     try:
         (OUT / "meta_ai_debug.txt").write_text(
@@ -29,6 +36,21 @@ def save_diagnostics(page, reason):
         page.screenshot(path=str(OUT / "meta_ai_debug.png"), full_page=True)
     except Exception as exc:
         print(f"Could not save page diagnostics: {exc}")
+
+
+def check_access_gate(page):
+    text = body_text(page).lower()
+    if any(marker in text for marker in AGE_GATE_MARKERS):
+        save_diagnostics(page, "Meta AI birthday/age confirmation screen")
+        raise RuntimeError(
+            "Meta AI is requiring birthday/age confirmation before chat. "
+            "This workflow will not provide personal information or bypass that screen."
+        )
+    if any(marker in text for marker in LOGIN_MARKERS):
+        save_diagnostics(page, "Login or human-verification wall")
+        raise RuntimeError(
+            "Meta AI requires login or human verification. Stopping without bypass."
+        )
 
 
 def composer_for(page):
@@ -45,16 +67,12 @@ def composer_for(page):
 
 
 def ask(page, prompt, timeout=180):
+    check_access_gate(page)
     composer = composer_for(page)
     if composer is None:
-        text = body_text(page).lower()
-        if any(marker in text for marker in LOGIN_MARKERS):
-            save_diagnostics(page, "Login or human-verification wall")
-            raise RuntimeError("Meta AI requires login or human verification. Stopping without bypass.")
         save_diagnostics(page, "Message box not found")
         raise RuntimeError("Could not locate Meta AI's message box; diagnostics were saved.")
 
-    before = body_text(page)
     composer.click()
     composer.fill(prompt)
     composer.press("Enter")
@@ -62,22 +80,12 @@ def ask(page, prompt, timeout=180):
     last_candidate, stable_since = "", None
 
     while time.time() < deadline:
+        check_access_gate(page)
         text = body_text(page)
-        low = text.lower()
-        if any(marker in low for marker in LOGIN_MARKERS):
-            save_diagnostics(page, "Login or human-verification wall after submission")
-            raise RuntimeError("Meta AI requested login or human verification. No bypass will be attempted.")
-
-        # Preferred path: Meta AI echoes the submitted prompt in the conversation.
+        # Only accept text after the exact submitted prompt is echoed in the
+        # conversation. Never treat a welcome/consent page as an AI answer.
         pos = text.rfind(prompt)
         candidate = text[pos + len(prompt):].strip() if pos >= 0 else ""
-
-        # Fallback: if the UI does not echo the exact prompt, use newly appended
-        # page text after the pre-submit snapshot. Diagnostics help refine this
-        # further if Meta changes its conversation layout.
-        if len(candidate) < 100 and text.startswith(before):
-            candidate = text[len(before):].strip()
-
         if len(candidate) > 100:
             if candidate == last_candidate:
                 stable_since = stable_since or time.time()
@@ -87,10 +95,12 @@ def ask(page, prompt, timeout=180):
                 last_candidate, stable_since = candidate, None
         time.sleep(2)
 
-    save_diagnostics(page, "No stable readable response detected before timeout")
-    excerpt = body_text(page)[-5000:]
-    print("Last visible page text (tail):\n" + excerpt)
-    raise TimeoutError("Meta AI did not return a detectable stable answer. Page diagnostics were saved.")
+    save_diagnostics(page, "No stable answer found after the submitted prompt")
+    print("Last visible page text (tail):\n" + body_text(page)[-5000:])
+    raise TimeoutError(
+        "Meta AI did not return a detectable answer. Page diagnostics were saved; "
+        "no page text was mislabelled as an answer."
+    )
 
 
 def main():
@@ -104,9 +114,7 @@ def main():
             print("Opening Meta AI in a fresh logged-out browser session.")
             page.goto("https://www.meta.ai/", wait_until="domcontentloaded", timeout=90000)
             page.wait_for_timeout(6000)
-            if any(m in body_text(page).lower() for m in LOGIN_MARKERS):
-                save_diagnostics(page, "Login or human-verification wall on initial load")
-                raise RuntimeError("Meta AI requires login or human verification in this session.")
+            check_access_gate(page)
             answer = ask(page, topic)
             (OUT / "meta_ai_original_answer.md").write_text(
                 f"# Meta AI original answer\n\n**Topic:** {topic}\n\n{answer}\n", encoding="utf-8")
